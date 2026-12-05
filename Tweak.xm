@@ -16,7 +16,6 @@
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-#import <dlfcn.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <time.h>
@@ -112,14 +111,8 @@ static BOOL qqna_swizzle_setObj(void) {
         IMP orig = method_getImplementation(m);
         gOrigSetObj = (setBannerObjImp)orig;
         method_setImplementation(m, (IMP)qqna_hooked_setPushBannerObject);
-        Dl_info info; memset(&info, 0, sizeof(info));
-        const char *img = "?";
-        if (dladdr(orig, &info) && info.dli_fname) {
-            const char *s = strrchr(info.dli_fname, '/');
-            img = s ? s + 1 : info.dli_fname;
-        }
-        qqna_log("SWIZZLE OK cls=%s sel=setPushBannerObject: origImage=%s",
-                 cands[i], img);
+        qqna_log("SWIZZLE OK cls=%s sel=setPushBannerObject: orig=%p",
+                 cands[i], (void *)orig);
         return YES;
     }
     qqna_log("SWIZZLE FAIL: no target class has setPushBannerObject:");
