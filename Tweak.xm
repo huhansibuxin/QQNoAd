@@ -207,25 +207,49 @@ static BOOL qqna_is_dress(UIView *v) {
     return NO;
 }
 
-static void qqna_scan_topright(UIView *container, UIView *v, int depth) {
-    if (!v || depth > 14) return;
+// 收集右上角圆钮：装扮钮 + 关闭叉。坐标兜底，不依赖类名/accessibility 文案
+// （实测那个装扮钮既不含 Decoration/Dress 类名、也没有 accessibilityLabel，
+//   靠 qqna_is_dress 认不出 → 必须用"位置 + 尺寸 + 可点击"来判定）
+static void qqna_collect_topright(UIView *container, UIView *v, NSMutableArray *out, int depth) {
+    if (!v || depth > 16) return;
     CGRect af = [v convertRect:v.bounds toView:container];
     CGFloat W = container.bounds.size.width;
-    if (af.origin.y < 160 && af.origin.x > W - 160 && af.size.width > 0) {
-        BOOL dress = qqna_is_dress(v);
-        BOOL close = qqna_is_close(v);
-        if (gForceTest || dress) {
-            qqna_log("TOPRIGHT cls=%s x=%.0f y=%.0f w=%.0f h=%.0f dress=%s close=%s",
+    // 右上角两个圆钮：y 约 50~110，x 靠近右缘，直径约 30~44
+    if (af.origin.y >= 40 && af.origin.y < 130 &&
+        af.origin.x > W - 190 && af.size.width >= 20 && af.size.width <= 60 &&
+        af.size.height >= 20 && af.size.height <= 60) {
+        BOOL clickable = [v isKindOfClass:[UIControl class]] ||
+                         v.userInteractionEnabled ||
+                         [v gestureRecognizers].count > 0;
+        if (clickable) {
+            [out addObject:v];
+            qqna_log("TOPRIGHT-CAND cls=%s x=%.0f y=%.0f w=%.0f h=%.0f dress=%s close=%s",
                      class_getName([v class]), af.origin.x, af.origin.y,
-                     af.size.width, af.size.height, dress ? "Y" : "N", close ? "Y" : "N");
-        }
-        if (dress && !close) {
-            gHitButton++;
-            qqna_log("HIT TOPRIGHT-DRESS-BUTTON cls=%s", class_getName([v class]));
-            qqna_hide(v, "TOPRIGHT-DRESS");
+                     af.size.width, af.size.height,
+                     qqna_is_dress(v) ? "Y" : "N", qqna_is_close(v) ? "Y" : "N");
         }
     }
-    for (UIView *sub in v.subviews) qqna_scan_topright(container, sub, depth + 1);
+    for (UIView *sub in v.subviews) qqna_collect_topright(container, sub, out, depth + 1);
+}
+
+static void qqna_scan_topright(UIView *container, UIView *root, int depth) {
+    NSMutableArray *cands = [NSMutableArray array];
+    qqna_collect_topright(container, root, cands, 0);
+    if (cands.count == 0) return;
+    // 按 x 升序：最右那个是关闭叉，保留；其余（装扮钮）全隐藏
+    [cands sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        CGRect ra = [a convertRect:a.bounds toView:container];
+        CGRect rb = [b convertRect:b.bounds toView:container];
+        if (ra.origin.x < rb.origin.x) return NSOrderedAscending;
+        if (ra.origin.x > rb.origin.x) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    for (int i = 0; i < (int)cands.count - 1; i++) {   // 注意：留最后一个（关闭叉）
+        UIView *v = cands[i];
+        if (qqna_is_close(v)) continue;               // 双重保险：识别为关闭的也放过
+        gHitButton++;
+        qqna_hide(v, "TOPRIGHT-DRESS");
+    }
 }
 
 %hook DrawerViewController
