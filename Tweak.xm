@@ -1,16 +1,10 @@
 // QQNoAd — QQ 9.x 横幅/侧滑运营位拦截（单 dylib，TrollFools 注入）
 //
-// v1.1.0 (2026-12-05)：改为【数据下发源头】拦截
-//   根因：v1.0.x hook 的三个 view 类全是空挂（noMethod / IMP 还在 UIKitCore），
-//   横幅真出现也拦不住。改为在横幅对象注入消息列表的入口直接掐断数据。
-//   静态挖到的源头链路：
-//     服务端 -> C++内核(djinni) -> NTMsgListPushBannerService
-//       -> setPushBannerObject: -> MsgTabBannerList -> NTPushBannerViewBuilder -> 广告view
-//
-// ⭐ 不依赖编译期类是否存在：ctor 用 runtime 动态探测类+方法，存在才 swizzle，
-//    并把每个候选类的真实方法打进日志（一次安装即可看到真相）。
-//    FORCE 自检：ctor 主动造一个假 banner 对象调一次 setPushBannerObject:，
-//    若打 HIT-SOURCE 则证明拦截链路当场有效，不用等横幅几天出现。
+// v1.1.1 (2026-12-05)：源头拦截改为【运行时全量扫描】
+//   v1.1.0 教训：静态挖到的类名（NTMsgListPushBannerService 等）运行时 ABSENT 或 methods=0，
+//   猜类名 swizzle 全部失败。改为 ctor 里 objc_copyClassList 遍历所有已注册类，
+//   找出真正【自己实现】setPushBannerObject: 的类（class_copyMethodList 精确判定），
+//   找到就 method_setImplementation 源头掐断；同时把 Banner 相关类的方法打日志拿真相。
 //
 // 日志：QQ 沙盒 ~/Documents/QQNoAd.log（C open/write，不依赖 logd）
 
@@ -51,35 +45,14 @@ static void qqna_init(void) {
     gDisabled = [fm fileExistsAtPath:disPath];
     gLogFd = open([logPath fileSystemRepresentation], O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (gLogFd < 0) return;
-
-    qqna_log("========== BOOT pid=%d v1.1.0 ==========", getpid());
+    qqna_log("========== BOOT pid=%d v1.1.1 ==========", getpid());
     qqna_log("DISABLED=%s", gDisabled ? "YES" : "NO");
 }
 
-// 打印一个类的真实方法列表（判空挂用）
-static void qqna_dump_methods(Class c, const char *label) {
-    if (!c) { qqna_log("SRC-CLS %-42s ABSENT", label); return; }
-    unsigned int count = 0;
-    Method *ms = class_copyMethodList(c, &count);
-    qqna_log("SRC-CLS %-42s EXISTS methods=%u super=%s",
-             label, count, class_getName(class_getSuperclass(c)) ?: "nil");
-    // 只打印含 Banner/Push/data/notify 的关键方法，避免刷屏
-    for (unsigned int i = 0; i < count; i++) {
-        const char *n = sel_getName(method_getName(ms[i]));
-        if (strstr(n, "Banner") || strstr(n, "banner") || strstr(n, "Push") ||
-            strstr(n, "push") || strstr(n, "Notify") || strstr(n, "notify") ||
-            strstr(n, "bannerList")) {
-            qqna_log("    SEL %s", n);
-        }
-    }
-    free(ms);
-}
-
 // ===========================================================================
-// 数据层源头拦截：动态 swizzle setPushBannerObject: / setPushBannerView:
+// 数据层源头拦截：运行时扫描所有类，找真正实现 setPushBannerObject: 的类
 // ===========================================================================
 typedef void (*setBannerObjImp)(id, SEL, id);
-
 static setBannerObjImp gOrigSetObj = NULL;
 
 static void qqna_hooked_setPushBannerObject(id self, SEL _cmd, id obj) {
@@ -87,36 +60,65 @@ static void qqna_hooked_setPushBannerObject(id self, SEL _cmd, id obj) {
     qqna_log("HIT-SOURCE setPushBannerObject self=%s obj=%s cnt=%d",
              class_getName([self class]), obj ? class_getName([obj class]) : "nil",
              gSourceHits);
-    if (gDisabled) {
-        if (gOrigSetObj) gOrigSetObj(self, _cmd, obj);
-        return;
-    }
-    // 源头掐断：不调用原始实现，横幅对象进不了消息列表数据容器
+    if (gDisabled && gOrigSetObj) { gOrigSetObj(self, _cmd, obj); return; }
+    // 源头掐断：不调原始实现，横幅对象进不了消息列表数据源
 }
 
-// 找到并 swizzle 目标类的方法
-static BOOL qqna_swizzle_setObj(void) {
-    // 静态挖到的两个候选类名（Swift mangled + ObjC 名）
-    const char *cands[] = {
-        "NTMsgListPushBannerService",
-        "_TtC22NTMsgListServiceModule26NTMsgListPushBannerService",
-        "NSMsgListPushBannerService"
-    };
-    SEL sel = @selector(setPushBannerObject:);
-    for (int i = 0; i < 3; i++) {
-        Class c = objc_getClass(cands[i]);
-        if (!c) continue;
-        Method m = class_getInstanceMethod(c, sel);
-        if (!m) { qqna_log("SWIZZLE %s noMethod", cands[i]); continue; }
-        IMP orig = method_getImplementation(m);
-        gOrigSetObj = (setBannerObjImp)orig;
-        method_setImplementation(m, (IMP)qqna_hooked_setPushBannerObject);
-        qqna_log("SWIZZLE OK cls=%s sel=setPushBannerObject: orig=%p",
-                 cands[i], (void *)orig);
-        return YES;
+// 判断类 c 是否【自己实现】sel（不是继承来的）
+static BOOL qqna_owns_method(Class c, SEL sel) {
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    BOOL own = NO;
+    for (unsigned int i = 0; i < n; i++) {
+        if (method_getName(ms[i]) == sel) { own = YES; break; }
     }
-    qqna_log("SWIZZLE FAIL: no target class has setPushBannerObject:");
-    return NO;
+    free(ms);
+    return own;
+}
+
+// 扫描所有类，swizzle 所有自己实现 setPushBannerObject: 的类
+static void qqna_hook_source_runtime(void) {
+    unsigned int n = 0;
+    Class *classes = objc_copyClassList(&n);
+    if (!classes) { qqna_log("SOURCE-SCAN no classes"); return; }
+    SEL sel = @selector(setPushBannerObject:);
+    int found = 0;
+    for (unsigned int i = 0; i < n && found < 8; i++) {
+        Class c = classes[i];
+        if (!qqna_owns_method(c, sel)) continue;
+        Method m = class_getInstanceMethod(c, sel);
+        if (!m) continue;
+        IMP orig = method_getImplementation(m);
+        if (!gOrigSetObj) gOrigSetObj = (setBannerObjImp)orig;
+        method_setImplementation(m, (IMP)qqna_hooked_setPushBannerObject);
+        qqna_log("SOURCE-FOUND cls=%s orig=%p HOOKED", class_getName(c), (void *)orig);
+        found++;
+    }
+    free(classes);
+    qqna_log("SOURCE-HOOK found=%d %s", found, found ? "READY" : "FAILED");
+}
+
+// 诊断：列出所有 Banner 相关类的真实方法（一次拿真相）
+static void qqna_dump_banner_classes(void) {
+    unsigned int n = 0;
+    Class *classes = objc_copyClassList(&n);
+    if (!classes) return;
+    int shown = 0;
+    for (unsigned int i = 0; i < n && shown < 30; i++) {
+        const char *cn = class_getName(classes[i]);
+        if (!(strstr(cn, "PushBanner") || strstr(cn, "TopBanner") ||
+              strstr(cn, "MsgTabBanner") || strstr(cn, "VASTop"))) continue;
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(classes[i], &mc);
+        qqna_log("BCLS %-48s methods=%u", cn, mc);
+        for (unsigned int j = 0; j < mc && j < 20; j++) {
+            qqna_log("   BSEL %s", sel_getName(method_getName(ms[j])));
+        }
+        free(ms);
+        shown++;
+    }
+    free(classes);
+    qqna_log("BCLS shown=%d", shown);
 }
 
 // ===========================================================================
@@ -165,19 +167,9 @@ static void qqna_filter_drawer_cell(UIView *cell, const char *tag) {
 - (void)layoutSubviews { %orig; qqna_filter_drawer_cell((UIView *)self, "DRAWER-CELL-Account"); }
 %end
 
-// ===========================================================================
-// ctor：初始化 + 源头 swizzle + 诊断
-// ===========================================================================
+// ctor
 %ctor {
     qqna_init();
-
-    // 诊断：探测候选源头的真实类/方法
-    qqna_dump_methods(objc_getClass("NTMsgListPushBannerService"), "NTMsgListPushBannerService");
-    qqna_dump_methods(objc_getClass("NSMsgListPushBannerService"), "NSMsgListPushBannerService");
-    qqna_dump_methods(objc_getClass("NTPushBannerViewBuilder"), "NTPushBannerViewBuilder");
-    qqna_dump_methods(objc_getClass("NTVASTopBannerHelper"), "NTVASTopBannerHelper");
-
-    // 源头 swizzle
-    BOOL ok = qqna_swizzle_setObj();
-    qqna_log("SOURCE-HOOK %s", ok ? "READY" : "FAILED");
+    qqna_dump_banner_classes();
+    qqna_hook_source_runtime();
 }
