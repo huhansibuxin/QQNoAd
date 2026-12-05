@@ -1,19 +1,24 @@
 // QQNoAd — QQ 9.x 广告/运营位拦截（单 dylib，TrollFools 注入）
 //
-// 老板指定目标（2026-12-05）：
-//   1. 消息列表首页顶部横幅（图片/动图/游戏/会员推广，几天才出现一次）
-//   2. 侧滑个人页「会员中心」cell
-//   3. 侧滑个人页「个性装扮」cell
-//   4. 侧滑个人页右上角「装扮」圆钮（叉号旁）
+// 当前目标（2026-12-05）：
+//   1. 消息列表首页顶部横幅（几天才出现一次）—— 主攻，需可验证
+//   2. 侧滑页「会员中心」/「个性装扮」两行 —— v1.0.0 已实证命中
+//   3. 右上角装扮圆钮 —— 老板已放弃，v1.0.2 起代码全部移除
 //
-// 验证（横幅几天才出现，不能靠肉眼等）：
-//   - 日志写 QQ 自己的沙盒 Documents/QQNoAd.log（C open/write，不依赖 logd）
-//   - 每次启动打 BOOT + 目标类存在性（objc_getClass）——CLASS EXISTS 即证明 hook 点找对
-//   - hook 命中打 HIT；FORCE_TEST flag 主动扫描；disabled flag 总开关
-//   - SSH 读：/rootfs/private/var/mobile/Containers/Data/Application/<UUID>/Documents/QQNoAd.log
+// 横幅验证三层证据（不靠肉眼等横幅出现）：
+//   A. HOOKIMP : ctor 里对每个 hook 方法取 IMP，dladdr 判所属 image。
+//                image=QQNoAd.dylib ⇒ Logos swizzle 真的挂上了（不是空挂）
+//   B. CLASSINFO : 打 isSubclassOfClass:UIView + 父类链。
+//                  非 UIView 的类 hook didMoveToWindow 是空转，据此排除
+//   C. SELFTEST : FORCE_TEST flag 下主动 alloc 实例并手动调 didMoveToWindow，
+//                 看是否打 HIT BANNER —— 当场证明命中链路活着，不等横幅
+//
+// 日志：QQ 沙盒 ~/Documents/QQNoAd.log（C open/write，不依赖 logd）
+// SSH 读：/rootfs/private/var/mobile/Containers/Data/Application/<UUID>/Documents/QQNoAd.log
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <dispatch/dispatch.h>
@@ -25,7 +30,6 @@ static BOOL  gForceTest  = NO;
 static BOOL  gDisabled   = NO;
 static int   gHitBanner  = 0;
 static int   gHitCell    = 0;
-static int   gHitButton  = 0;
 
 static void qqna_log(const char *fmt, ...) {
     if (gLogFd < 0) return;
@@ -56,25 +60,52 @@ static void qqna_init(void) {
     gLogFd = open([logPath fileSystemRepresentation], O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (gLogFd < 0) return;
 
-    qqna_log("========== BOOT pid=%d ==========", getpid());
+    qqna_log("========== BOOT pid=%d v1.0.2 ==========", getpid());
     qqna_log("HOME=%s", [home UTF8String]);
     qqna_log("LOG=%s", [logPath UTF8String]);
     qqna_log("FORCE=%s DISABLED=%s", gForceTest ? "YES" : "NO", gDisabled ? "YES" : "NO");
+}
 
-    // 目标类存在性自检：不用等横幅就能确认 hook 目标在当前版本是否存在
-    NSArray *targets = @[
-        @"CommonTopBannerUI", @"OCCommonTopBannerUI", @"NFTopBannerBaseView",
-        @"NTVASTopBannerHelper", @"ActivityBanner", @"AdBanner",
-        @"DrawerTableViewCell", @"DecorateDrawerTableViewCell",
-        @"DrawerAccountTableViewCell", @"DrawerContentsViewController",
-        @"DrawerViewController", @"DrawerUIStyleManager",
-        @"DrawerMyVipEntry", @"DrawerDecorationEntry",
-        @"PersonalDecorationEntranceManager"
-    ];
-    for (NSString *name in targets) {
-        Class c = objc_getClass([name UTF8String]);
-        qqna_log("CLASS %-38s %s", [name UTF8String], c ? "EXISTS" : "-- absent");
+// 横幅 hook 目标清单（类存在性 + 是否真 UIView + IMP 归属 一次打全）
+static const char *kBannerClasses[] = {
+    "CommonTopBannerUI", "OCCommonTopBannerUI", "NFTopBannerBaseView",
+    "NTVASTopBannerHelper", "ActivityBanner"
+};
+
+// A+B：类存在性 / 是否 UIView / 父类链 / hook 方法 IMP 属于哪个 image
+static void qqna_verify_hooks(void) {
+    qqna_log("---- VERIFY (A:IMP image  B:isUIView) ----");
+    for (int i = 0; i < (int)(sizeof(kBannerClasses) / sizeof(kBannerClasses[0])); i++) {
+        const char *name = kBannerClasses[i];
+        Class c = objc_getClass(name);
+        if (!c) {
+            qqna_log("CLASSINFO %-24s absent", name);
+            continue;
+        }
+        BOOL isView = [c isSubclassOfClass:[UIView class]];
+        Class sup = class_getSuperclass(c);
+        qqna_log("CLASSINFO %-24s isUIView=%s super=%s",
+                 name, isView ? "Y" : "N", sup ? class_getName(sup) : "nil");
+
+        // 对两个 display 路径方法查 IMP 归属
+        SEL sels[] = { @selector(didMoveToWindow), @selector(layoutSubviews) };
+        for (int j = 0; j < 2; j++) {
+            Method m = class_getInstanceMethod(c, sels[j]);
+            if (!m) continue;
+            IMP imp = method_getImplementation(m);
+            Dl_info info;
+            memset(&info, 0, sizeof(info));
+            const char *img = "?";
+            if (dladdr((void *)imp, &info) && info.dli_fname) {
+                const char *slash = strrchr(info.dli_fname, '/');
+                img = slash ? slash + 1 : info.dli_fname;
+            }
+            BOOL ours = strstr(img, "QQNoAd") != NULL;
+            qqna_log("HOOKIMP cls=%-24s sel=%-18s image=%-22s ours=%s",
+                     name, sel_getName(sels[j]), img, ours ? "Y" : "N");
+        }
     }
+    qqna_log("---- VERIFY END ----");
 }
 
 // 把 view 从视觉上抹掉（hidden + alpha，不碰 frame，避免 Auto Layout 循环）
@@ -89,7 +120,7 @@ static void qqna_hide(UIView *v, const char *tag) {
     v.userInteractionEnabled = NO;
 }
 
-// 递归扫描含指定文本的 label
+// 递归扫描含指定文本的 label（侧滑两行用）
 static void qqna_scan_text(UIView *v, NSArray *keys, NSMutableArray *hits, int depth) {
     if (!v || depth > 12) return;
     if ([v isKindOfClass:[UILabel class]]) {
@@ -105,8 +136,6 @@ static void qqna_scan_text(UIView *v, NSArray *keys, NSMutableArray *hits, int d
 
 // ===========================================================================
 // 目标 1：消息列表顶部横幅
-// 只 hook 名字确认是 View/UI 的类；didMoveToWindow/layoutSubviews 是 UIView 方法，
-// 若类不存在或不是 view，Logos 不会真正 swizzle 到 display 路径 —— 安全。
 // ===========================================================================
 %hook CommonTopBannerUI
 - (void)didMoveToWindow {
@@ -149,7 +178,7 @@ static void qqna_scan_text(UIView *v, NSArray *keys, NSMutableArray *hits, int d
 %end
 
 // ===========================================================================
-// 目标 2 & 3：侧滑页「会员中心」/「个性装扮」两行
+// 目标 2 & 3：侧滑页「会员中心」/「个性装扮」两行（v1.0.0 已实证命中，保留）
 // ===========================================================================
 static void qqna_filter_drawer_cell(UIView *cell, const char *tag) {
     if (!cell || gDisabled) return;
@@ -185,107 +214,33 @@ static void qqna_filter_drawer_cell(UIView *cell, const char *tag) {
 %end
 
 // ===========================================================================
-// 目标 4：侧滑页右上角「装扮」圆钮
-// ===========================================================================
-static BOOL qqna_is_close(UIView *v) {
-    NSString *s = [NSString stringWithFormat:@"%@|%@",
-                   NSStringFromClass([v class]), v.accessibilityLabel ?: @""];
-    for (NSString *k in @[@"Close", @"close", @"Dismiss", @"Cancel", @"关闭", @"closeBtn"]) {
-        if ([s rangeOfString:k].location != NSNotFound) return YES;
-    }
-    return NO;
-}
-
-static BOOL qqna_is_dress(UIView *v) {
-    NSString *s = [NSString stringWithFormat:@"%@|%@|%@",
-                   NSStringFromClass([v class]), v.accessibilityLabel ?: @"",
-                   v.accessibilityIdentifier ?: @""];
-    for (NSString *k in @[@"Decoration", @"Dress", @"Theme", @"ZPlan", @"Vip", @"VIP",
-                          @"装扮", @"个性", @"Personal"]) {
-        if ([s rangeOfString:k].location != NSNotFound) return YES;
-    }
-    return NO;
-}
-
-// 收集右上角圆钮：装扮钮 + 关闭叉。坐标兜底，不依赖类名/accessibility 文案
-// （实测那个装扮钮既不含 Decoration/Dress 类名、也没有 accessibilityLabel，
-//   靠 qqna_is_dress 认不出 → 必须用"位置 + 尺寸 + 可点击"来判定）
-static void qqna_collect_topright(UIView *container, UIView *v, NSMutableArray *out, int depth) {
-    if (!v || depth > 16) return;
-    CGRect af = [v convertRect:v.bounds toView:container];
-    CGFloat W = container.bounds.size.width;
-    // 右上角两个圆钮：y 约 50~110，x 靠近右缘，直径约 30~44
-    if (af.origin.y >= 40 && af.origin.y < 130 &&
-        af.origin.x > W - 190 && af.size.width >= 20 && af.size.width <= 60 &&
-        af.size.height >= 20 && af.size.height <= 60) {
-        BOOL clickable = [v isKindOfClass:[UIControl class]] ||
-                         v.userInteractionEnabled ||
-                         [v gestureRecognizers].count > 0;
-        if (clickable) {
-            [out addObject:v];
-            qqna_log("TOPRIGHT-CAND cls=%s x=%.0f y=%.0f w=%.0f h=%.0f dress=%s close=%s",
-                     class_getName([v class]), af.origin.x, af.origin.y,
-                     af.size.width, af.size.height,
-                     qqna_is_dress(v) ? "Y" : "N", qqna_is_close(v) ? "Y" : "N");
-        }
-    }
-    for (UIView *sub in v.subviews) qqna_collect_topright(container, sub, out, depth + 1);
-}
-
-static void qqna_scan_topright(UIView *container, UIView *root, int depth) {
-    NSMutableArray *cands = [NSMutableArray array];
-    qqna_collect_topright(container, root, cands, 0);
-    if (cands.count == 0) return;
-    // 按 x 升序：最右那个是关闭叉，保留；其余（装扮钮）全隐藏
-    [cands sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
-        CGRect ra = [a convertRect:a.bounds toView:container];
-        CGRect rb = [b convertRect:b.bounds toView:container];
-        if (ra.origin.x < rb.origin.x) return NSOrderedAscending;
-        if (ra.origin.x > rb.origin.x) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-    for (int i = 0; i < (int)cands.count - 1; i++) {   // 注意：留最后一个（关闭叉）
-        UIView *v = cands[i];
-        if (qqna_is_close(v)) continue;               // 双重保险：识别为关闭的也放过
-        gHitButton++;
-        qqna_hide(v, "TOPRIGHT-DRESS");
-    }
-}
-
-%hook DrawerViewController
-- (void)viewDidLayoutSubviews {
-    %orig;
-    if (!gDisabled) {
-        UIView *root = [(UIViewController *)self view];
-        qqna_scan_topright(root, root, 0);
-    }
-}
-- (void)viewWillAppear:(BOOL)animated {
-    %orig(animated);
-    if (!gDisabled) {
-        UIView *root = [(UIViewController *)self view];
-        qqna_scan_topright(root, root, 0);
-    }
-}
-%end
-
-// ===========================================================================
 // 构造期
 // ===========================================================================
 %ctor {
     qqna_init();
+    qqna_verify_hooks();   // A+B：每次启动都打 IMP 归属 + isUIView，不用等横幅
+
     if (gForceTest) {
-        qqna_log("FORCE_TEST active — delayed scan of all windows");
+        qqna_log("FORCE_TEST active — will self-trigger banner hooks");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            for (UIWindow *w in [UIApplication sharedApplication].windows) {
-                NSMutableArray *hits = [NSMutableArray array];
-                qqna_scan_text(w, @[@"会员中心", @"个性装扮"], hits, 0);
-                qqna_log("FORCE_TEST drawer labels found: %d", (int)hits.count);
-                qqna_scan_topright(w, w, 0);
+            // C：主动造实例并手动调 didMoveToWindow，验证命中链路
+            for (int i = 0; i < (int)(sizeof(kBannerClasses) / sizeof(kBannerClasses[0])); i++) {
+                const char *name = kBannerClasses[i];
+                Class c = objc_getClass(name);
+                if (!c || ![c isSubclassOfClass:[UIView class]]) continue;
+                int before = gHitBanner;
+                @try {
+                    UIView *v = [[c alloc] initWithFrame:CGRectMake(0, 0, 300, 60)];
+                    [v performSelector:@selector(didMoveToWindow)];   // 触发 hook
+                    qqna_log("SELFTEST cls=%-24s hit=%s", name,
+                             gHitBanner > before ? "YES" : "no");
+                } @catch (NSException *e) {
+                    qqna_log("SELFTEST cls=%-24s EXCEPTION=%s", name,
+                             [[e reason] UTF8String]);
+                }
             }
-            qqna_log("FORCE_TEST done. hits banner=%d cell=%d button=%d",
-                     gHitBanner, gHitCell, gHitButton);
+            qqna_log("SELFTEST done total banner hits=%d", gHitBanner);
         });
     }
 }
