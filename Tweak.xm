@@ -1,12 +1,13 @@
-// QQNoAd — QQ 9.x 横幅/侧滑运营位拦截（单 dylib，TrollFools 注入）
+// QQNoAd — QQ 9.x 消息列表顶部广告横幅拦截（单 dylib，TrollFools 注入）
 //
-// v1.1.1 (2026-12-05)：源头拦截改为【运行时全量扫描】
-//   v1.1.0 教训：静态挖到的类名（NTMsgListPushBannerService 等）运行时 ABSENT 或 methods=0，
-//   猜类名 swizzle 全部失败。改为 ctor 里 objc_copyClassList 遍历所有已注册类，
-//   找出真正【自己实现】setPushBannerObject: 的类（class_copyMethodList 精确判定），
-//   找到就 method_setImplementation 源头掐断；同时把 Banner 相关类的方法打日志拿真相。
-//
-// 日志：QQ 沙盒 ~/Documents/QQNoAd.log（C open/write，不依赖 logd）
+// v1.1.2 (2026-12-05)：精准源头拦截
+//   v1.1.1 教训：运行时扫描找到的唯一 setPushBannerObject: 实现者是
+//   FlashTransferBannerManager（闪传提示条），拦它=误伤，广告横幅没碰到。
+//   本次改用 v1.1.1 日志挖到的真广告源头 QQPushBannerWithQBossManager（QBoss 广告平台），
+//   掐断 hasPushBannerConfiguration / hasPushBannerConfigurationAndImageReady /
+//   currentConfiguration —— 广告配置下不来，横幅必然不显示。
+//   日志只记广告：命中时打配置 taskID/imageURL/schemaURL + 调用栈，节流（同一 taskID 只打一次）。
+//   侧滑两行隐藏功能保留，日志删除。
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -17,7 +18,6 @@
 
 static int   gLogFd    = -1;
 static BOOL  gDisabled = NO;
-static int   gSourceHits = 0;
 
 static void qqna_log(const char *fmt, ...) {
     if (gLogFd < 0) return;
@@ -36,93 +36,117 @@ static void qqna_log(const char *fmt, ...) {
 }
 
 static void qqna_init(void) {
-    NSString *home = NSHomeDirectory();
-    NSString *dir  = [home stringByAppendingPathComponent:@"Documents"];
-    NSString *logPath   = [dir stringByAppendingPathComponent:@"QQNoAd.log"];
-    NSString *disPath   = [dir stringByAppendingPathComponent:@"QQNoAd.disabled"];
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+    NSString *logPath = [dir stringByAppendingPathComponent:@"QQNoAd.log"];
+    NSString *disPath = [dir stringByAppendingPathComponent:@"QQNoAd.disabled"];
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     gDisabled = [fm fileExistsAtPath:disPath];
     gLogFd = open([logPath fileSystemRepresentation], O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (gLogFd < 0) return;
-    qqna_log("========== BOOT pid=%d v1.1.1 ==========", getpid());
+    qqna_log("========== BOOT pid=%d v1.1.2 ==========", getpid());
     qqna_log("DISABLED=%s", gDisabled ? "YES" : "NO");
 }
 
 // ===========================================================================
-// 数据层源头拦截：运行时扫描所有类，找真正实现 setPushBannerObject: 的类
+// 精准源头拦截：QQPushBannerWithQBossManager（QBoss 广告配置）
 // ===========================================================================
-typedef void (*setBannerObjImp)(id, SEL, id);
-static setBannerObjImp gOrigSetObj = NULL;
+typedef BOOL (*qqna_bool_imp)(id, SEL);
+typedef id   (*qqna_obj_imp)(id, SEL);
 
-static void qqna_hooked_setPushBannerObject(id self, SEL _cmd, id obj) {
-    gSourceHits++;
-    qqna_log("HIT-SOURCE setPushBannerObject self=%s obj=%s cnt=%d",
-             class_getName([self class]), obj ? class_getName([obj class]) : "nil",
-             gSourceHits);
-    if (gDisabled && gOrigSetObj) { gOrigSetObj(self, _cmd, obj); return; }
-    // 源头掐断：不调原始实现，横幅对象进不了消息列表数据源
+static qqna_bool_imp gOrigHas       = NULL;  // hasPushBannerConfiguration
+static qqna_bool_imp gOrigHasReady  = NULL;  // hasPushBannerConfigurationAndImageReady
+static qqna_obj_imp  gOrigCurrent   = NULL;  // currentConfiguration
+
+static int         gAdHitCount = 0;   // 广告配置命中总数
+static NSString   *gLastAdKey  = nil; // 上次打详情的广告 key（节流）
+
+static NSString *qqna_safe_str(id obj, SEL sel) {
+    if (!obj || ![obj respondsToSelector:sel]) return nil;
+    id v = [obj performSelector:sel];
+    return [v isKindOfClass:[NSString class]] ? (NSString *)v : nil;
 }
 
-// 判断类 c 是否【自己实现】sel（不是继承来的）
-static BOOL qqna_owns_method(Class c, SEL sel) {
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(c, &n);
-    BOOL own = NO;
-    for (unsigned int i = 0; i < n; i++) {
-        if (method_getName(ms[i]) == sel) { own = YES; break; }
+// 广告命中：第一次/新广告打完整详情 + 调用栈，同广告只计数（节流）
+static void qqna_report_ad(id cfg, const char *via) {
+    gAdHitCount++;
+    NSString *tid = qqna_safe_str(cfg, @selector(taskID));
+    NSString *key = (tid.length) ? [NSString stringWithFormat:@"%@|%s", tid, via]
+                                 : [NSString stringWithFormat:@"%s", via];
+    if ([key isEqualToString:gLastAdKey]) {
+        if (gAdHitCount % 20 == 0) qqna_log("AD-HIT cnt=%d (throttled)", gAdHitCount);
+        return;
     }
-    free(ms);
-    return own;
+    gLastAdKey = [key copy];
+
+    NSString *img    = qqna_safe_str(cfg, @selector(imageURL));
+    NSString *schema = qqna_safe_str(cfg, @selector(schemaURL));
+    NSString *link   = qqna_safe_str(cfg, @selector(linkURL));
+    qqna_log("AD-HIT cnt=%d via=%s taskID=%s", gAdHitCount, via,
+             tid ? [tid UTF8String] : "-");
+    qqna_log("   cfg img=%s schema=%s link=%s",
+             img ? [img UTF8String] : "-",
+             schema ? [schema UTF8String] : "-",
+             link ? [link UTF8String] : "-");
+    NSArray *stack = [NSThread callStackSymbols];
+    NSUInteger lim = stack.count < 12 ? stack.count : 12;
+    for (NSUInteger i = 0; i < lim; i++) {
+        qqna_log("   stack %s", [stack[i] UTF8String]);
+    }
 }
 
-// 扫描所有类，swizzle 所有自己实现 setPushBannerObject: 的类
-static void qqna_hook_source_runtime(void) {
-    unsigned int n = 0;
-    Class *classes = objc_copyClassList(&n);
-    if (!classes) { qqna_log("SOURCE-SCAN no classes"); return; }
-    SEL sel = @selector(setPushBannerObject:);
-    int found = 0;
-    for (unsigned int i = 0; i < n && found < 8; i++) {
-        Class c = classes[i];
-        if (!qqna_owns_method(c, sel)) continue;
-        Method m = class_getInstanceMethod(c, sel);
-        if (!m) continue;
+static BOOL qqna_hooked_has(id self, SEL _cmd) {
+    BOOL has = gOrigHas ? gOrigHas(self, _cmd) : NO;
+    if (has && !gDisabled) {
+        qqna_report_ad(nil, "hasPushBannerConfiguration");
+        return NO;
+    }
+    return has;
+}
+
+static BOOL qqna_hooked_hasReady(id self, SEL _cmd) {
+    BOOL has = gOrigHasReady ? gOrigHasReady(self, _cmd) : NO;
+    if (has && !gDisabled) {
+        qqna_report_ad(nil, "hasPushBannerConfigurationAndImageReady");
+        return NO;
+    }
+    return has;
+}
+
+static id qqna_hooked_current(id self, SEL _cmd) {
+    id cfg = (gOrigCurrent && !gDisabled) ? gOrigCurrent(self, _cmd) : nil;
+    if (cfg && !gDisabled) {
+        qqna_report_ad(cfg, "currentConfiguration");
+        return nil;   // 配置掐断，view 层拿不到广告数据
+    }
+    return cfg;
+}
+
+// 只 hook 真正自己实现该方法的类，避免空挂
+static void qqna_hook_qboss(void) {
+    Class c = objc_getClass("QQPushBannerWithQBossManager");
+    if (!c) { qqna_log("QBoss-HOOK class ABSENT"); return; }
+
+    struct { SEL sel; IMP newImp; void **orig; const char *name; } specs[] = {
+        { @selector(hasPushBannerConfiguration),            (IMP)qqna_hooked_has,      (void **)&gOrigHas,      "hasPushBannerConfiguration" },
+        { @selector(hasPushBannerConfigurationAndImageReady),(IMP)qqna_hooked_hasReady, (void **)&gOrigHasReady, "hasPushBannerConfigurationAndImageReady" },
+        { @selector(currentConfiguration),                  (IMP)qqna_hooked_current,  (void **)&gOrigCurrent,  "currentConfiguration" },
+    };
+    int hooked = 0;
+    for (int i = 0; i < 3; i++) {
+        Method m = class_getInstanceMethod(c, specs[i].sel);
+        if (!m) { qqna_log("QBoss-HOOK %s MISSING", specs[i].name); continue; }
         IMP orig = method_getImplementation(m);
-        if (!gOrigSetObj) gOrigSetObj = (setBannerObjImp)orig;
-        method_setImplementation(m, (IMP)qqna_hooked_setPushBannerObject);
-        qqna_log("SOURCE-FOUND cls=%s orig=%p HOOKED", class_getName(c), (void *)orig);
-        found++;
+        *specs[i].orig = (void *)orig;
+        method_setImplementation(m, specs[i].newImp);
+        qqna_log("QBoss-HOOK %s OK orig=%p", specs[i].name, (void *)orig);
+        hooked++;
     }
-    free(classes);
-    qqna_log("SOURCE-HOOK found=%d %s", found, found ? "READY" : "FAILED");
-}
-
-// 诊断：列出所有 Banner 相关类的真实方法（一次拿真相）
-static void qqna_dump_banner_classes(void) {
-    unsigned int n = 0;
-    Class *classes = objc_copyClassList(&n);
-    if (!classes) return;
-    int shown = 0;
-    for (unsigned int i = 0; i < n && shown < 30; i++) {
-        const char *cn = class_getName(classes[i]);
-        if (!(strstr(cn, "PushBanner") || strstr(cn, "TopBanner") ||
-              strstr(cn, "MsgTabBanner") || strstr(cn, "VASTop"))) continue;
-        unsigned int mc = 0;
-        Method *ms = class_copyMethodList(classes[i], &mc);
-        qqna_log("BCLS %-48s methods=%u", cn, mc);
-        for (unsigned int j = 0; j < mc && j < 20; j++) {
-            qqna_log("   BSEL %s", sel_getName(method_getName(ms[j])));
-        }
-        free(ms);
-        shown++;
-    }
-    free(classes);
-    qqna_log("BCLS shown=%d", shown);
+    qqna_log("QBoss-HOOK total=%d/3 %s", hooked, hooked == 3 ? "READY" : "PARTIAL");
 }
 
 // ===========================================================================
-// 侧滑页「会员中心」/「个性装扮」两行（已实证命中，保留）
+// 侧滑页「会员中心」/「个性装扮」两行：隐藏功能保留，日志已删
 // ===========================================================================
 static void qqna_scan_text(UIView *v, NSArray *keys, NSMutableArray *hits, int depth) {
     if (!v || depth > 12) return;
@@ -137,39 +161,28 @@ static void qqna_scan_text(UIView *v, NSArray *keys, NSMutableArray *hits, int d
     for (UIView *sub in v.subviews) qqna_scan_text(sub, keys, hits, depth + 1);
 }
 
-static void qqna_hide(UIView *v, const char *tag) {
-    if (!v) return;
-    if (v.hidden && v.alpha <= 0.01) return;
-    qqna_log("HIT-DRAWER %s cls=%s", tag, class_getName([v class]));
-    v.hidden = YES;
-    v.alpha  = 0.0f;
-    v.userInteractionEnabled = NO;
-}
-
-static void qqna_filter_drawer_cell(UIView *cell, const char *tag) {
+static void qqna_filter_drawer_cell(UIView *cell) {
     if (!cell || gDisabled) return;
     NSMutableArray *hits = [NSMutableArray array];
     qqna_scan_text(cell, @[@"会员中心", @"个性装扮"], hits, 0);
     if (hits.count > 0) {
-        qqna_log("HIT-DRAWER %s cls=%s matched=%s", tag, class_getName([cell class]),
-                 [[hits componentsJoinedByString:@","] UTF8String]);
-        qqna_hide(cell, tag);
+        cell.hidden = YES;
+        cell.alpha  = 0.0f;
+        cell.userInteractionEnabled = NO;
     }
 }
 
 %hook DrawerTableViewCell
-- (void)layoutSubviews { %orig; qqna_filter_drawer_cell((UIView *)self, "DRAWER-CELL"); }
+- (void)layoutSubviews { %orig; qqna_filter_drawer_cell((UIView *)self); }
 %end
 %hook DecorateDrawerTableViewCell
-- (void)layoutSubviews { %orig; qqna_filter_drawer_cell((UIView *)self, "DRAWER-CELL-Decorate"); }
+- (void)layoutSubviews { %orig; qqna_filter_drawer_cell((UIView *)self); }
 %end
 %hook DrawerAccountTableViewCell
-- (void)layoutSubviews { %orig; qqna_filter_drawer_cell((UIView *)self, "DRAWER-CELL-Account"); }
+- (void)layoutSubviews { %orig; qqna_filter_drawer_cell((UIView *)self); }
 %end
 
-// ctor
 %ctor {
     qqna_init();
-    qqna_dump_banner_classes();
-    qqna_hook_source_runtime();
+    qqna_hook_qboss();
 }
