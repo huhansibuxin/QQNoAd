@@ -231,11 +231,17 @@ static void qqna_scan_topright(UIView *container, UIView *v, int depth) {
 %hook DrawerViewController
 - (void)viewDidLayoutSubviews {
     %orig;
-    if (!gDisabled) qqna_scan_topright(self.view, self.view, 0);
+    if (!gDisabled) {
+        UIView *root = [(UIViewController *)self view];
+        qqna_scan_topright(root, root, 0);
+    }
 }
 - (void)viewWillAppear:(BOOL)animated {
     %orig(animated);
-    if (!gDisabled) qqna_scan_topright(self.view, self.view, 0);
+    if (!gDisabled) {
+        UIView *root = [(UIViewController *)self view];
+        qqna_scan_topright(root, root, 0);
+    }
 }
 %end
 
