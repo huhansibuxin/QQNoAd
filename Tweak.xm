@@ -60,6 +60,7 @@ static qqna_obj_imp  gOrigCurrent   = NULL;  // currentConfiguration
 
 static int         gAdHitCount = 0;   // 广告配置命中总数
 static NSString   *gLastAdKey  = nil; // 上次打详情的广告 key（节流）
+static time_t      gLastReportTime = 0; // 上次打详情的时间（时间窗口节流）
 
 static NSString *qqna_safe_str(id obj, SEL sel) {
     if (!obj || ![obj respondsToSelector:sel]) return nil;
@@ -73,11 +74,15 @@ static void qqna_report_ad(id cfg, const char *via) {
     NSString *tid = qqna_safe_str(cfg, @selector(taskID));
     NSString *key = (tid.length) ? [NSString stringWithFormat:@"%@|%s", tid, via]
                                  : [NSString stringWithFormat:@"%s", via];
-    if ([key isEqualToString:gLastAdKey]) {
+    time_t now = time(NULL);
+    // 时间窗口节流：同一 key 且 60s 内不重复打详情，防止主线程刷屏；
+    // 超过 60s 的新广告（哪怕 taskID 相同/为 nil）必打完整栈 → 下次必能抓到来源。
+    if ([key isEqualToString:gLastAdKey] && (now - gLastReportTime) < 60) {
         if (gAdHitCount % 20 == 0) qqna_log("AD-HIT cnt=%d (throttled)", gAdHitCount);
         return;
     }
     gLastAdKey = [key copy];
+    gLastReportTime = now;
 
     NSString *img    = qqna_safe_str(cfg, @selector(imageURL));
     NSString *schema = qqna_safe_str(cfg, @selector(schemaURL));
@@ -114,12 +119,12 @@ static BOOL qqna_hooked_hasReady(id self, SEL _cmd) {
 }
 
 static id qqna_hooked_current(id self, SEL _cmd) {
-    id cfg = (gOrigCurrent && !gDisabled) ? gOrigCurrent(self, _cmd) : nil;
+    id cfg = gOrigCurrent ? gOrigCurrent(self, _cmd) : nil;  // 始终调 orig
     if (cfg && !gDisabled) {
         qqna_report_ad(cfg, "currentConfiguration");
         return nil;   // 配置掐断，view 层拿不到广告数据
     }
-    return cfg;
+    return cfg;       // disabled 时放行原配置，开关不失效
 }
 
 // 只 hook 真正自己实现该方法的类，避免空挂
@@ -163,6 +168,9 @@ static void qqna_scan_text(UIView *v, NSArray *keys, NSMutableArray *hits, int d
 
 static void qqna_filter_drawer_cell(UIView *cell) {
     if (!cell || gDisabled) return;
+    // 已被我们隐藏的 cell 不再递归扫描（复用时系统会在 prepareForReuse 重置 hidden/alpha，
+    // 届时会重新扫描），避免 layoutSubviews 高频触发时反复遍历 view 树浪费主线程。
+    if (cell.hidden && cell.alpha <= 0.01) return;
     NSMutableArray *hits = [NSMutableArray array];
     qqna_scan_text(cell, @[@"会员中心", @"个性装扮"], hits, 0);
     if (hits.count > 0) {
