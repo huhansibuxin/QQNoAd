@@ -1,0 +1,9 @@
+Package: com.huhansibuxin.qqnoad
+Name: QQNoAd
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: QQ 9.x 精准拦截：消息列表顶部广告横幅、侧滑页会员中心/个性装扮两行、右上角装扮圆钮。单 dylib，TrollFools 注入。日志写 QQ 沙盒 Documents/QQNoAd.log。
+Maintainer: huhansibuxin
+Author: huhansibuxin
+Section: Tweaks
+Depends: ellekit

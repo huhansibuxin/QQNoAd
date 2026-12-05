@@ -1,0 +1,76 @@
+name: Build QQNoAd (dylib only)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        run: |
+          git clone --depth 1 --branch "${{ github.ref_name }}" https://github.com/huhansibuxin/QQNoAd.git .
+
+      - name: Setup Theos
+        run: |
+          git clone --recurse-submodules https://github.com/theos/theos.git ${{ runner.temp }}/theos
+          find ${{ runner.temp }}/theos/bin -name "*.pl" -exec sed -i '' '1s|#!/usr/bin/perl|#!/usr/bin/env perl|' {} \;
+          echo "THEOS=${{ runner.temp }}/theos" >> $GITHUB_ENV
+          echo "THEOS_PACKAGE_SCHEME=rootless" >> $GITHUB_ENV
+
+      - name: Install dependencies
+        run: brew install dpkg ldid
+
+      - name: Install SDK
+        run: |
+          cd ${{ runner.temp }}/theos/sdks
+          for i in 1 2 3; do
+            rm -rf sdkrepo
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdkrepo && break
+            echo "sdk clone retry $i"; sleep 10
+          done
+          cd sdkrepo
+          git sparse-checkout set iPhoneOS16.5.sdk
+          cp -R iPhoneOS16.5.sdk ../
+          cd ..
+          rm -rf sdkrepo
+
+      - name: Build dylib
+        run: |
+          set -eo pipefail
+          : > build.log
+          make 2>&1 | tee -a build.log
+
+          DYLIB=$(find .theos -name 'QQNoAd.dylib' | head -1)
+          if [ -z "$DYLIB" ]; then echo "ERROR: dylib not found" | tee -a build.log; exit 1; fi
+          echo "built dylib: $DYLIB" | tee -a build.log
+
+          # 改写 CydiaSubstrate 依赖为 @executable_path/Frameworks/...（TrollFools 注入后同目录）
+          CUR=$(otool -L "$DYLIB" | grep -i 'CydiaSubstrate.framework/CydiaSubstrate' | awk '{print $1}' | head -1 || true)
+          echo "dep before: $CUR" | tee -a build.log
+          if [ -n "$CUR" ]; then
+            install_name_tool -change "$CUR" @executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate "$DYLIB"
+          fi
+          echo "dep after:" | tee -a build.log
+          otool -L "$DYLIB" | tee -a build.log
+
+          ldid -S "$DYLIB"
+
+          mkdir -p out
+          cp "$DYLIB" out/QQNoAd.dylib
+          shasum -a 256 out/QQNoAd.dylib | tee -a build.log
+
+      - name: Upload build log (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+
+      - name: Upload dylib
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: QQNoAd-dylib
+          path: out/QQNoAd.dylib
