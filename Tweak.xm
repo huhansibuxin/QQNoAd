@@ -1,14 +1,11 @@
 // QQNoAd — QQ 9.x 拦截（单 dylib，TrollFools 注入）
 //
-// v1.2.1 (2026-12-06)：升级弹窗改精准 hook，删掉 objc_copyClassList 全量扫描
-//   v1.2.0 教训：运行时全量扫描（objc_copyClassList 遍历所有类）冷启动卡顿，
-//   且扫到的启动任务宿主（MABaseApplication/ZTPPortalViewController）在"关于"页零触发——
-//   关于页走的是独立的 QQNewVersionUpdateService。
-//   本版按日志抓到的真实类名，全部改成 %hook 精准命中，零扫描、零遍历。
-//   拦截目标：
-//     · 广告横幅：QQPushBannerWithQBossManager（QBoss 配置源头）
-//     · 侧滑三行：会员中心/个性装扮/免流量（cell 文本隐藏）
-//     · 升级弹窗：服务层 4 判定方法返 NO + 视图层 2 弹窗类 didMoveToWindow 隐藏
+// v1.3.0 (2026-12-06)：只拦「启动时弹的升级对话框」；关于页「有新版本可用」文字与红点一律不碰。
+//   v1.2.1 教训：按 v1.2.0 扫描结果推断的 appHasNewVersion / checkNeedForceUpgrade /
+//   QQNewVersionUpdateService 四方法运行时零命中（UPG-HIT=0）——类存在 ≠ 方法被调用。
+//   本版改为「弹窗出现即拦」：hook 候选弹窗类的多显示路径 + keyWindow 显示时扫描升级文案兜底。
+//   仅启动后 40 秒窗口内生效，日志 60 秒节流，零轮询、零全量类扫描。
+//   保留：QBoss 广告源头拦截 + 侧滑三行隐藏（已验证稳定）。
 //   日志只记广告 + 升级命中（节流），侧滑三行无日志。
 
 #import <UIKit/UIKit.h>
@@ -20,6 +17,7 @@
 
 static int   gLogFd    = -1;
 static BOOL  gDisabled = NO;
+static time_t gLaunchTime = 0;
 
 static void qqna_log(const char *fmt, ...) {
     if (gLogFd < 0) return;
@@ -46,12 +44,13 @@ static void qqna_init(void) {
     gDisabled = [fm fileExistsAtPath:disPath];
     gLogFd = open([logPath fileSystemRepresentation], O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (gLogFd < 0) return;
-    qqna_log("========== BOOT pid=%d v1.2.1 ==========", getpid());
+    gLaunchTime = time(NULL);
+    qqna_log("========== BOOT pid=%d v1.3.0 ==========", getpid());
     qqna_log("DISABLED=%s", gDisabled ? "YES" : "NO");
 }
 
 // ===========================================================================
-// 精准源头拦截：QQPushBannerWithQBossManager（QBoss 广告配置）
+// 精准源头拦截：QQPushBannerWithQBossManager（QBoss 广告配置）— 未改动
 // ===========================================================================
 typedef BOOL (*qqna_bool_imp)(id, SEL);
 typedef id   (*qqna_obj_imp)(id, SEL);
@@ -135,7 +134,7 @@ static void qqna_hook_qboss(void) {
 }
 
 // ===========================================================================
-// 侧滑页「会员中心」/「个性装扮」/「免流量」三行：隐藏功能保留，日志已删
+// 侧滑页「会员中心」/「个性装扮」/「免流量」三行：隐藏功能保留，日志已删 — 未改动
 // ===========================================================================
 static void qqna_scan_text(UIView *v, NSArray *keys, NSMutableArray *hits, int depth) {
     if (!v || depth > 12) return;
@@ -169,14 +168,19 @@ static void qqna_filter_drawer_cell(UIView *cell) {
 %end
 
 // ===========================================================================
-// v1.2.1 升级弹窗精准拦截（真实类名来自 v1.2.0 日志，零扫描零遍历）
-//   服务层：MABaseApplication/ZTPPortalViewController（启动任务）+ QQNewVersionUpdateService（关于页）
-//   视图层：ZTPForceUpdateAlertView / QQNewViewUpdateDialogWindow
+// v1.3.0 启动升级弹窗拦截（诊断 + 拦截合一）
+//   只拦启动时弹的对话框；关于页文字 / 红点一律不碰。
+//   ① 候选弹窗类接 didMoveToWindow / layoutSubviews / makeKeyAndVisible → 直接隐藏
+//   ② UIWindow makeKeyAndVisible 时对 alert 级窗口扫升级文案 → 兜底隐藏并记录类名
+//   全部动作仅在启动后 40 秒窗口内生效；日志 60 秒节流；扫描限深度/节点，不卡主线程。
 // ===========================================================================
 static int    gUpgRunCount = 0;
 static time_t gUpgLastTime = 0;
 
-// 节流：每 60 秒最多一条升级命中日志，防主线程刷屏
+static BOOL qqna_in_launch_window(void) {
+    return (time(NULL) - gLaunchTime) <= 40;
+}
+
 static void qqna_upg_run(const char *method) {
     gUpgRunCount++;
     time_t now = time(NULL);
@@ -186,63 +190,78 @@ static void qqna_upg_run(const char *method) {
     }
 }
 
-static void qqna_hide_upgrade_view(UIView *v) {
-    if (!v || gDisabled) return;
+static void qqna_hide_upgrade_view(UIView *v, const char *tag) {
+    if (!v || gDisabled || !qqna_in_launch_window()) return;
     if (v.hidden && v.alpha <= 0.01) return;
-    qqna_upg_run("view-didMoveToWindow");
+    qqna_upg_run(tag);
     v.hidden = YES; v.alpha = 0.0f; v.userInteractionEnabled = NO;
 }
 
-// ---- 服务层：启动任务宿主（v1.2.0 日志抓到的真实类）----
-%hook MABaseApplication
-- (BOOL)appHasNewVersion {
-    if (!gDisabled) qqna_upg_run("appHasNewVersion");
+// 只匹配明确的升级动作文案，避免误伤普通「版本」字样
+static NSArray *gUpgKeys = nil;
+static BOOL qqna_is_upgrade_text(NSString *t) {
+    if (!t || t.length == 0 || t.length > 80) return NO;
+    if (!gUpgKeys) {
+        gUpgKeys = @[@"新版本可用", @"发现新版本", @"立即升级", @"版本更新",
+                     @"立即更新", @"升级到", @"前往更新", @"更新版本"];
+    }
+    for (NSString *k in gUpgKeys) {
+        if ([t rangeOfString:k].location != NSNotFound) return YES;
+    }
     return NO;
+}
+
+static int gScanNodes = 0;
+static UIView *qqna_find_upgrade_text(UIView *v, int depth) {
+    if (!v || depth > 8) return nil;
+    if (++gScanNodes > 200) return nil;
+    if ([v isKindOfClass:[UILabel class]] && qqna_is_upgrade_text(((UILabel *)v).text)) return v;
+    if ([v isKindOfClass:[UIButton class]] &&
+        qqna_is_upgrade_text([(UIButton *)v titleForState:UIControlStateNormal])) return v;
+    for (UIView *s in v.subviews) {
+        UIView *r = qqna_find_upgrade_text(s, depth + 1);
+        if (r) return r;
+    }
+    return nil;
+}
+
+// ② 通用兜底 + 诊断：记录启动期出现的窗口类名/level，命中升级文案即整窗隐藏
+%hook UIWindow
+- (void)makeKeyAndVisible {
+    %orig;
+    if (gDisabled || !qqna_in_launch_window()) return;
+    qqna_log("UPG-WIN cls=%s level=%.1f", [NSStringFromClass([self class]) UTF8String], self.windowLevel);
+    gScanNodes = 0;
+    UIView *hit = qqna_find_upgrade_text(self, 0);
+    if (hit) {
+        qqna_upg_run("window-upgrade-text");
+        self.hidden = YES; self.alpha = 0.0f;
+    }
 }
 %end
 
-%hook ZTPPortalViewController
-- (BOOL)checkNeedForceUpgrade {
-    if (!gDisabled) qqna_upg_run("checkNeedForceUpgrade");
-    return NO;
-}
-%end
-
-// ---- 服务层：关于页新版本更新服务（独立链路，才是"关于"页提示的源头）----
-%hook QQNewVersionUpdateService
-- (BOOL)hasNewVersionUpdate {
-    if (!gDisabled) qqna_upg_run("hasNewVersionUpdate");
-    return NO;
-}
-- (BOOL)needShowNewVersionUpdate:(id)arg {
-    if (!gDisabled) qqna_upg_run("needShowNewVersionUpdate:");
-    return NO;
-}
-- (void)showVersionUpdateAlertView {
-    if (!gDisabled) qqna_upg_run("showVersionUpdateAlertView");
-    return;   // 不弹升级提示
-}
-- (void)showNewVersionUpdateIfNeed {
-    if (!gDisabled) qqna_upg_run("showNewVersionUpdateIfNeed");
-    return;   // 不弹升级提示
-}
-%end
-
-// ---- 视图层兜底：真实弹窗类 ----
+// ① 候选弹窗类：多显示路径覆盖（v1.2.1 只 hook didMoveToWindow，零命中）
 %hook ZTPForceUpdateAlertView
-- (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self); }
-%end
-%hook QQNewViewUpdateDialogWindow
-- (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self); }
+- (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self, "ZTPForceUpdateAlertView"); }
+- (void)layoutSubviews { %orig; qqna_hide_upgrade_view((UIView *)self, "ZTPForceUpdateAlertView-layout"); }
 %end
 
-// 单点类存在性探测（O(1) 哈希查几个已知类名，不是遍历，不卡冷启动）
+%hook QQNewViewUpdateDialogWindow
+- (void)makeKeyAndVisible { %orig; qqna_hide_upgrade_view((UIView *)self, "QQNewViewUpdateDialogWindow"); }
+- (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self, "QQNewViewUpdateDialogWindow-move"); }
+%end
+
+%hook VersionUpdateAlertView
+- (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self, "VersionUpdateAlertView"); }
+- (void)layoutSubviews { %orig; qqna_hide_upgrade_view((UIView *)self, "VersionUpdateAlertView-layout"); }
+%end
+
+// 单点类存在性探测（O(1) 查表，不是遍历，不卡冷启动）
 static void qqna_probe_upgrade_classes(void) {
     const char *names[] = {
-        "MABaseApplication", "ZTPPortalViewController",
-        "QQNewVersionUpdateService", "ZTPForceUpdateAlertView", "QQNewViewUpdateDialogWindow"
+        "ZTPForceUpdateAlertView", "QQNewViewUpdateDialogWindow", "VersionUpdateAlertView"
     };
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 3; i++)
         qqna_log("UPG-CLS %s %s", names[i], objc_getClass(names[i]) ? "EXISTS" : "ABSENT");
 }
 
