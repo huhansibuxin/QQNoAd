@@ -245,7 +245,7 @@ static BOOL qqna_hooked_checkNeedForceUpgrade(id self, SEL _cmd) {
 static void qqna_hooked_upgrade_view_didMove(id self, SEL _cmd) {
     NSString *cn = NSStringFromClass([self class]);
     NSValue *ov = gUpgViewOrig[cn];
-    if (ov) { IMP orig = [ov pointerValue]; if (orig) ((void(*)(id, SEL))orig)(self, _cmd); }
+    if (ov) { IMP orig = (IMP)[ov pointerValue]; if (orig) ((void(*)(id, SEL))orig)(self, _cmd); }
     if (!gDisabled) {
         qqna_report_upgrade_view([cn UTF8String]);
         UIView *v = (UIView *)self;
@@ -311,7 +311,7 @@ static int qqna_hook_upgrade_views(void) {
         if (!isView) continue;
         SEL sel = @selector(didMoveToWindow);
         IMP orig = class_replaceMethod(c, sel, (IMP)qqna_hooked_upgrade_view_didMove, "v@:");
-        if (orig) gUpgViewOrig[NSStringFromClass(c)] = [NSValue valueWithPointer:orig];
+        if (orig) gUpgViewOrig[NSStringFromClass(c)] = [NSValue valueWithPointer:(void *)orig];
         qqna_log("UPG-VIEW cls=%s HOOKED orig=%p", cn, (void *)orig);
         total++;
     }
