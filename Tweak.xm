@@ -1,10 +1,10 @@
 // QQNoAd — QQ 9.x 拦截（单 dylib，TrollFools 注入）
 //
-// v1.3.0 (2026-12-06)：只拦「启动时弹的升级对话框」；关于页「有新版本可用」文字与红点一律不碰。
-//   v1.2.1 教训：按 v1.2.0 扫描结果推断的 appHasNewVersion / checkNeedForceUpgrade /
-//   QQNewVersionUpdateService 四方法运行时零命中（UPG-HIT=0）——类存在 ≠ 方法被调用。
-//   本版改为「弹窗出现即拦」：hook 候选弹窗类的多显示路径 + keyWindow 显示时扫描升级文案兜底。
-//   仅启动后 40 秒窗口内生效，日志 60 秒节流，零轮询、零全量类扫描。
+// v1.4.0 (2026-12-06)：只拦「启动时弹的升级对话框」；关于页「有新版本可用」文字与红点一律不碰。
+//   v1.3.0 教训：40 秒启动窗口 + UIWindow 文案扫描兜底方向错了——弹窗是「很久之后偶尔才弹」，
+//   40 秒覆盖不到，且启动期扫描带来微卡。已删除。
+//   本版恢复 v1.2.1 的服务层精准 hook（静态编译的类名/方法名来自二进制符号，全程生效），
+//   + 视图层两个运行时 EXISTS 的弹窗类全程隐藏。日志 60 秒节流，零轮询、零全量扫描。
 //   保留：QBoss 广告源头拦截 + 侧滑三行隐藏（已验证稳定）。
 //   日志只记广告 + 升级命中（节流），侧滑三行无日志。
 
@@ -17,7 +17,6 @@
 
 static int   gLogFd    = -1;
 static BOOL  gDisabled = NO;
-static time_t gLaunchTime = 0;
 
 static void qqna_log(const char *fmt, ...) {
     if (gLogFd < 0) return;
@@ -44,8 +43,7 @@ static void qqna_init(void) {
     gDisabled = [fm fileExistsAtPath:disPath];
     gLogFd = open([logPath fileSystemRepresentation], O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (gLogFd < 0) return;
-    gLaunchTime = time(NULL);
-    qqna_log("========== BOOT pid=%d v1.3.0 ==========", getpid());
+    qqna_log("========== BOOT pid=%d v1.4.0 ==========", getpid());
     qqna_log("DISABLED=%s", gDisabled ? "YES" : "NO");
 }
 
@@ -168,18 +166,13 @@ static void qqna_filter_drawer_cell(UIView *cell) {
 %end
 
 // ===========================================================================
-// v1.3.0 启动升级弹窗拦截（诊断 + 拦截合一）
+// v1.4.0 启动升级弹窗拦截：服务层精准 hook（全程生效）+ 视图层两个 EXISTS 弹窗类隐藏
 //   只拦启动时弹的对话框；关于页文字 / 红点一律不碰。
-//   ① 候选弹窗类接 didMoveToWindow / layoutSubviews / makeKeyAndVisible → 直接隐藏
-//   ② UIWindow makeKeyAndVisible 时对 alert 级窗口扫升级文案 → 兜底隐藏并记录类名
-//   全部动作仅在启动后 40 秒窗口内生效；日志 60 秒节流；扫描限深度/节点，不卡主线程。
+//   类名/方法名来自二进制符号静态编译，全程生效，不限时间窗。
+//   日志 60 秒节流，零轮询、零全量扫描、零文案遍历。
 // ===========================================================================
 static int    gUpgRunCount = 0;
 static time_t gUpgLastTime = 0;
-
-static BOOL qqna_in_launch_window(void) {
-    return (time(NULL) - gLaunchTime) <= 40;
-}
 
 static void qqna_upg_run(const char *method) {
     gUpgRunCount++;
@@ -191,77 +184,63 @@ static void qqna_upg_run(const char *method) {
 }
 
 static void qqna_hide_upgrade_view(UIView *v, const char *tag) {
-    if (!v || gDisabled || !qqna_in_launch_window()) return;
+    if (!v || gDisabled) return;
     if (v.hidden && v.alpha <= 0.01) return;
     qqna_upg_run(tag);
     v.hidden = YES; v.alpha = 0.0f; v.userInteractionEnabled = NO;
 }
 
-// 只匹配明确的升级动作文案，避免误伤普通「版本」字样
-static NSArray *gUpgKeys = nil;
-static BOOL qqna_is_upgrade_text(NSString *t) {
-    if (!t || t.length == 0 || t.length > 80) return NO;
-    if (!gUpgKeys) {
-        gUpgKeys = @[@"新版本可用", @"发现新版本", @"立即升级", @"版本更新",
-                     @"立即更新", @"升级到", @"前往更新", @"更新版本"];
-    }
-    for (NSString *k in gUpgKeys) {
-        if ([t rangeOfString:k].location != NSNotFound) return YES;
-    }
+// ---- 服务层：精准 hook，全程生效（启动任务宿主 + 新版本更新服务）----
+%hook MABaseApplication
+- (BOOL)appHasNewVersion {
+    if (!gDisabled) qqna_upg_run("appHasNewVersion");
     return NO;
-}
-
-static int gScanNodes = 0;
-static UIView *qqna_find_upgrade_text(UIView *v, int depth) {
-    if (!v || depth > 8) return nil;
-    if (++gScanNodes > 200) return nil;
-    if ([v isKindOfClass:[UILabel class]] && qqna_is_upgrade_text(((UILabel *)v).text)) return v;
-    if ([v isKindOfClass:[UIButton class]] &&
-        qqna_is_upgrade_text([(UIButton *)v titleForState:UIControlStateNormal])) return v;
-    for (UIView *s in v.subviews) {
-        UIView *r = qqna_find_upgrade_text(s, depth + 1);
-        if (r) return r;
-    }
-    return nil;
-}
-
-// ② 通用兜底 + 诊断：记录启动期出现的窗口类名/level，命中升级文案即整窗隐藏
-%hook UIWindow
-- (void)makeKeyAndVisible {
-    %orig;
-    if (gDisabled || !qqna_in_launch_window()) return;
-    qqna_log("UPG-WIN cls=%s level=%.1f", [NSStringFromClass([self class]) UTF8String], self.windowLevel);
-    gScanNodes = 0;
-    UIView *hit = qqna_find_upgrade_text(self, 0);
-    if (hit) {
-        qqna_upg_run("window-upgrade-text");
-        self.hidden = YES; self.alpha = 0.0f;
-    }
 }
 %end
 
-// ① 候选弹窗类：多显示路径覆盖（v1.2.1 只 hook didMoveToWindow，零命中）
+%hook ZTPPortalViewController
+- (BOOL)checkNeedForceUpgrade {
+    if (!gDisabled) qqna_upg_run("checkNeedForceUpgrade");
+    return NO;
+}
+%end
+
+%hook QQNewVersionUpdateService
+- (BOOL)hasNewVersionUpdate {
+    if (!gDisabled) qqna_upg_run("hasNewVersionUpdate");
+    return NO;
+}
+- (BOOL)needShowNewVersionUpdate:(id)arg {
+    if (!gDisabled) qqna_upg_run("needShowNewVersionUpdate:");
+    return NO;
+}
+- (void)showVersionUpdateAlertView {
+    if (!gDisabled) qqna_upg_run("showVersionUpdateAlertView");
+    return;
+}
+- (void)showNewVersionUpdateIfNeed {
+    if (!gDisabled) qqna_upg_run("showNewVersionUpdateIfNeed");
+    return;
+}
+%end
+
+// ---- 视图层兜底：仅保留运行时 EXISTS 的两个弹窗类，全程隐藏 ----
 %hook ZTPForceUpdateAlertView
 - (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self, "ZTPForceUpdateAlertView"); }
 - (void)layoutSubviews { %orig; qqna_hide_upgrade_view((UIView *)self, "ZTPForceUpdateAlertView-layout"); }
 %end
 
 %hook QQNewViewUpdateDialogWindow
-- (void)makeKeyAndVisible { %orig; qqna_hide_upgrade_view((UIView *)self, "QQNewViewUpdateDialogWindow"); }
-- (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self, "QQNewViewUpdateDialogWindow-move"); }
-%end
-
-%hook VersionUpdateAlertView
-- (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self, "VersionUpdateAlertView"); }
-- (void)layoutSubviews { %orig; qqna_hide_upgrade_view((UIView *)self, "VersionUpdateAlertView-layout"); }
+- (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self, "QQNewViewUpdateDialogWindow"); }
 %end
 
 // 单点类存在性探测（O(1) 查表，不是遍历，不卡冷启动）
 static void qqna_probe_upgrade_classes(void) {
     const char *names[] = {
-        "ZTPForceUpdateAlertView", "QQNewViewUpdateDialogWindow", "VersionUpdateAlertView"
+        "MABaseApplication", "ZTPPortalViewController", "QQNewVersionUpdateService",
+        "ZTPForceUpdateAlertView", "QQNewViewUpdateDialogWindow"
     };
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 5; i++)
         qqna_log("UPG-CLS %s %s", names[i], objc_getClass(names[i]) ? "EXISTS" : "ABSENT");
 }
 
