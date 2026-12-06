@@ -151,7 +151,7 @@ static void qqna_hook_qboss(void) {
 }
 
 // ===========================================================================
-// 侧滑页「会员中心」/「个性装扮」两行：隐藏功能保留，日志已删
+// 侧滑页「会员中心」/「个性装扮」/「免流量」三行：隐藏功能保留，日志已删
 // ===========================================================================
 static void qqna_scan_text(UIView *v, NSArray *keys, NSMutableArray *hits, int depth) {
     if (!v || depth > 12) return;
@@ -172,7 +172,7 @@ static void qqna_filter_drawer_cell(UIView *cell) {
     // 届时会重新扫描），避免 layoutSubviews 高频触发时反复遍历 view 树浪费主线程。
     if (cell.hidden && cell.alpha <= 0.01) return;
     NSMutableArray *hits = [NSMutableArray array];
-    qqna_scan_text(cell, @[@"会员中心", @"个性装扮"], hits, 0);
+    qqna_scan_text(cell, @[@"会员中心", @"个性装扮", @"免流量"], hits, 0);
     if (hits.count > 0) {
         cell.hidden = YES;
         cell.alpha  = 0.0f;
