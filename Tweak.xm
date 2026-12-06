@@ -1,13 +1,15 @@
-// QQNoAd — QQ 9.x 消息列表顶部广告横幅拦截（单 dylib，TrollFools 注入）
+// QQNoAd — QQ 9.x 拦截（单 dylib，TrollFools 注入）
 //
-// v1.1.2 (2026-12-05)：精准源头拦截
-//   v1.1.1 教训：运行时扫描找到的唯一 setPushBannerObject: 实现者是
-//   FlashTransferBannerManager（闪传提示条），拦它=误伤，广告横幅没碰到。
-//   本次改用 v1.1.1 日志挖到的真广告源头 QQPushBannerWithQBossManager（QBoss 广告平台），
-//   掐断 hasPushBannerConfiguration / hasPushBannerConfigurationAndImageReady /
-//   currentConfiguration —— 广告配置下不来，横幅必然不显示。
-//   日志只记广告：命中时打配置 taskID/imageURL/schemaURL + 调用栈，节流（同一 taskID 只打一次）。
-//   侧滑两行隐藏功能保留，日志删除。
+// v1.2.1 (2026-12-06)：升级弹窗改精准 hook，删掉 objc_copyClassList 全量扫描
+//   v1.2.0 教训：运行时全量扫描（objc_copyClassList 遍历所有类）冷启动卡顿，
+//   且扫到的启动任务宿主（MABaseApplication/ZTPPortalViewController）在"关于"页零触发——
+//   关于页走的是独立的 QQNewVersionUpdateService。
+//   本版按日志抓到的真实类名，全部改成 %hook 精准命中，零扫描、零遍历。
+//   拦截目标：
+//     · 广告横幅：QQPushBannerWithQBossManager（QBoss 配置源头）
+//     · 侧滑三行：会员中心/个性装扮/免流量（cell 文本隐藏）
+//     · 升级弹窗：服务层 4 判定方法返 NO + 视图层 2 弹窗类 didMoveToWindow 隐藏
+//   日志只记广告 + 升级命中（节流），侧滑三行无日志。
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -15,7 +17,6 @@
 #import <unistd.h>
 #import <time.h>
 #import <stdarg.h>
-#import <string.h>
 
 static int   gLogFd    = -1;
 static BOOL  gDisabled = NO;
@@ -45,7 +46,7 @@ static void qqna_init(void) {
     gDisabled = [fm fileExistsAtPath:disPath];
     gLogFd = open([logPath fileSystemRepresentation], O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (gLogFd < 0) return;
-    qqna_log("========== BOOT pid=%d v1.2.0 ==========", getpid());
+    qqna_log("========== BOOT pid=%d v1.2.1 ==========", getpid());
     qqna_log("DISABLED=%s", gDisabled ? "YES" : "NO");
 }
 
@@ -55,13 +56,13 @@ static void qqna_init(void) {
 typedef BOOL (*qqna_bool_imp)(id, SEL);
 typedef id   (*qqna_obj_imp)(id, SEL);
 
-static qqna_bool_imp gOrigHas       = NULL;  // hasPushBannerConfiguration
-static qqna_bool_imp gOrigHasReady  = NULL;  // hasPushBannerConfigurationAndImageReady
-static qqna_obj_imp  gOrigCurrent   = NULL;  // currentConfiguration
+static qqna_bool_imp gOrigHas       = NULL;
+static qqna_bool_imp gOrigHasReady  = NULL;
+static qqna_obj_imp  gOrigCurrent   = NULL;
 
-static int         gAdHitCount = 0;   // 广告配置命中总数
-static NSString   *gLastAdKey  = nil; // 上次打详情的广告 key（节流）
-static time_t      gLastReportTime = 0; // 上次打详情的时间（时间窗口节流）
+static int         gAdHitCount = 0;
+static NSString   *gLastAdKey  = nil;
+static time_t      gLastReportTime = 0;
 
 static NSString *qqna_safe_str(id obj, SEL sel) {
     if (!obj || ![obj respondsToSelector:sel]) return nil;
@@ -69,15 +70,12 @@ static NSString *qqna_safe_str(id obj, SEL sel) {
     return [v isKindOfClass:[NSString class]] ? (NSString *)v : nil;
 }
 
-// 广告命中：第一次/新广告打完整详情 + 调用栈，同广告只计数（节流）
 static void qqna_report_ad(id cfg, const char *via) {
     gAdHitCount++;
     NSString *tid = qqna_safe_str(cfg, @selector(taskID));
     NSString *key = (tid.length) ? [NSString stringWithFormat:@"%@|%s", tid, via]
                                  : [NSString stringWithFormat:@"%s", via];
     time_t now = time(NULL);
-    // 时间窗口节流：同一 key 且 60s 内不重复打详情，防止主线程刷屏；
-    // 超过 60s 的新广告（哪怕 taskID 相同/为 nil）必打完整栈 → 下次必能抓到来源。
     if ([key isEqualToString:gLastAdKey] && (now - gLastReportTime) < 60) {
         if (gAdHitCount % 20 == 0) qqna_log("AD-HIT cnt=%d (throttled)", gAdHitCount);
         return;
@@ -96,47 +94,32 @@ static void qqna_report_ad(id cfg, const char *via) {
              link ? [link UTF8String] : "-");
     NSArray *stack = [NSThread callStackSymbols];
     NSUInteger lim = stack.count < 12 ? stack.count : 12;
-    for (NSUInteger i = 0; i < lim; i++) {
-        qqna_log("   stack %s", [stack[i] UTF8String]);
-    }
+    for (NSUInteger i = 0; i < lim; i++) qqna_log("   stack %s", [stack[i] UTF8String]);
 }
 
 static BOOL qqna_hooked_has(id self, SEL _cmd) {
     BOOL has = gOrigHas ? gOrigHas(self, _cmd) : NO;
-    if (has && !gDisabled) {
-        qqna_report_ad(nil, "hasPushBannerConfiguration");
-        return NO;
-    }
+    if (has && !gDisabled) { qqna_report_ad(nil, "hasPushBannerConfiguration"); return NO; }
     return has;
 }
-
 static BOOL qqna_hooked_hasReady(id self, SEL _cmd) {
     BOOL has = gOrigHasReady ? gOrigHasReady(self, _cmd) : NO;
-    if (has && !gDisabled) {
-        qqna_report_ad(nil, "hasPushBannerConfigurationAndImageReady");
-        return NO;
-    }
+    if (has && !gDisabled) { qqna_report_ad(nil, "hasPushBannerConfigurationAndImageReady"); return NO; }
     return has;
 }
-
 static id qqna_hooked_current(id self, SEL _cmd) {
-    id cfg = gOrigCurrent ? gOrigCurrent(self, _cmd) : nil;  // 始终调 orig
-    if (cfg && !gDisabled) {
-        qqna_report_ad(cfg, "currentConfiguration");
-        return nil;   // 配置掐断，view 层拿不到广告数据
-    }
-    return cfg;       // disabled 时放行原配置，开关不失效
+    id cfg = gOrigCurrent ? gOrigCurrent(self, _cmd) : nil;
+    if (cfg && !gDisabled) { qqna_report_ad(cfg, "currentConfiguration"); return nil; }
+    return cfg;
 }
 
-// 只 hook 真正自己实现该方法的类，避免空挂
 static void qqna_hook_qboss(void) {
     Class c = objc_getClass("QQPushBannerWithQBossManager");
     if (!c) { qqna_log("QBoss-HOOK class ABSENT"); return; }
-
     struct { SEL sel; IMP newImp; void **orig; const char *name; } specs[] = {
-        { @selector(hasPushBannerConfiguration),            (IMP)qqna_hooked_has,      (void **)&gOrigHas,      "hasPushBannerConfiguration" },
+        { @selector(hasPushBannerConfiguration),             (IMP)qqna_hooked_has,      (void **)&gOrigHas,      "hasPushBannerConfiguration" },
         { @selector(hasPushBannerConfigurationAndImageReady),(IMP)qqna_hooked_hasReady, (void **)&gOrigHasReady, "hasPushBannerConfigurationAndImageReady" },
-        { @selector(currentConfiguration),                  (IMP)qqna_hooked_current,  (void **)&gOrigCurrent,  "currentConfiguration" },
+        { @selector(currentConfiguration),                   (IMP)qqna_hooked_current,  (void **)&gOrigCurrent,  "currentConfiguration" },
     };
     int hooked = 0;
     for (int i = 0; i < 3; i++) {
@@ -166,21 +149,15 @@ static void qqna_scan_text(UIView *v, NSArray *keys, NSMutableArray *hits, int d
     }
     for (UIView *sub in v.subviews) qqna_scan_text(sub, keys, hits, depth + 1);
 }
-
 static void qqna_filter_drawer_cell(UIView *cell) {
     if (!cell || gDisabled) return;
-    // 已被我们隐藏的 cell 不再递归扫描（复用时系统会在 prepareForReuse 重置 hidden/alpha，
-    // 届时会重新扫描），避免 layoutSubviews 高频触发时反复遍历 view 树浪费主线程。
     if (cell.hidden && cell.alpha <= 0.01) return;
     NSMutableArray *hits = [NSMutableArray array];
     qqna_scan_text(cell, @[@"会员中心", @"个性装扮", @"免流量"], hits, 0);
     if (hits.count > 0) {
-        cell.hidden = YES;
-        cell.alpha  = 0.0f;
-        cell.userInteractionEnabled = NO;
+        cell.hidden = YES; cell.alpha = 0.0f; cell.userInteractionEnabled = NO;
     }
 }
-
 %hook DrawerTableViewCell
 - (void)layoutSubviews { %orig; qqna_filter_drawer_cell((UIView *)self); }
 %end
@@ -192,141 +169,85 @@ static void qqna_filter_drawer_cell(UIView *cell) {
 %end
 
 // ===========================================================================
-// v1.2.0 升级弹窗双层拦截（服务层 + 视图层兜底）
-//   服务层：运行时扫描找 appHasNewVersion / checkNewVersionUpdate /
-//           checkNeedForceUpgrade 的真实宿主（实例+元类），返回 NO / 直接 return。
-//   视图层：扫描类名含 UpgradeAlert/UpdateDialog/ForceUpdate 的 UIView 子类，
-//           didMoveToWindow 隐藏自身；命中打 12 行调用栈（节流 60s）。
-//   不写死类名（v1.1.0 教训），一次装机日志即可看到真实宿主。
+// v1.2.1 升级弹窗精准拦截（真实类名来自 v1.2.0 日志，零扫描零遍历）
+//   服务层：MABaseApplication/ZTPPortalViewController（启动任务）+ QQNewVersionUpdateService（关于页）
+//   视图层：ZTPForceUpdateAlertView / QQNewViewUpdateDialogWindow
 // ===========================================================================
-static int       gUpgHitCount = 0;
-static NSString *gLastUpgKey  = nil;
-static time_t    gLastUpgTime = 0;
-static NSMutableDictionary *gUpgViewOrig = nil;
+static int    gUpgRunCount = 0;
+static time_t gUpgLastTime = 0;
 
-static void qqna_report_upgrade_view(const char *cls) {
-    gUpgHitCount++;
-    NSString *key = [NSString stringWithFormat:@"view|%s", cls];
+// 节流：每 60 秒最多一条升级命中日志，防主线程刷屏
+static void qqna_upg_run(const char *method) {
+    gUpgRunCount++;
     time_t now = time(NULL);
-    if ([key isEqualToString:gLastUpgKey] && (now - gLastUpgTime) < 60) {
-        if (gUpgHitCount % 20 == 0) qqna_log("UPG-VIEW-HIT cnt=%d (throttled)", gUpgHitCount);
-        return;
-    }
-    gLastUpgKey = [key copy];
-    gLastUpgTime = now;
-    qqna_log("UPG-VIEW-HIT cnt=%d cls=%s (service layer missed!)", gUpgHitCount, cls);
-    NSArray *stack = [NSThread callStackSymbols];
-    NSUInteger lim = stack.count < 12 ? stack.count : 12;
-    for (NSUInteger i = 0; i < lim; i++) qqna_log("   stack %s", [stack[i] UTF8String]);
-}
-
-static BOOL qqna_hooked_appHasNewVersion(id self, SEL _cmd) {
-    if (!gDisabled) {
-        gUpgHitCount++;
-        if (gUpgHitCount % 20 == 1) qqna_log("UPG-SVC-RUN appHasNewVersion cls=%s cnt=%d->NO", class_getName([self class]), gUpgHitCount);
-    }
-    return NO;   // 让 QQ 认为没新版本
-}
-static void qqna_hooked_checkNewVersionUpdate(id self, SEL _cmd) {
-    if (!gDisabled) {
-        gUpgHitCount++;
-        if (gUpgHitCount % 20 == 1) qqna_log("UPG-SVC-RUN checkNewVersionUpdate cls=%s cnt=%d->skip", class_getName([self class]), gUpgHitCount);
-    }
-    // 不调 orig，跳过版本检查任务
-}
-static BOOL qqna_hooked_checkNeedForceUpgrade(id self, SEL _cmd) {
-    if (!gDisabled) {
-        gUpgHitCount++;
-        if (gUpgHitCount % 20 == 1) qqna_log("UPG-SVC-RUN checkNeedForceUpgrade cls=%s cnt=%d->NO", class_getName([self class]), gUpgHitCount);
-    }
-    return NO;   // 阻止强制升级
-}
-
-static void qqna_hooked_upgrade_view_didMove(id self, SEL _cmd) {
-    NSString *cn = NSStringFromClass([self class]);
-    NSValue *ov = gUpgViewOrig[cn];
-    if (ov) { IMP orig = (IMP)[ov pointerValue]; if (orig) ((void(*)(id, SEL))orig)(self, _cmd); }
-    if (!gDisabled) {
-        qqna_report_upgrade_view([cn UTF8String]);
-        UIView *v = (UIView *)self;
-        v.hidden = YES; v.alpha = 0.0f; v.userInteractionEnabled = NO;
+    if (gUpgRunCount == 1 || (now - gUpgLastTime) >= 60) {
+        gUpgLastTime = now;
+        qqna_log("UPG-HIT %s cnt=%d -> blocked", method, gUpgRunCount);
     }
 }
 
-static int qqna_hook_upgrade_svc(void) {
-    int total = 0;
-    unsigned int ncls = 0;
-    Class *classes = objc_copyClassList(&ncls);
-    if (!classes) return 0;
-    struct { SEL sel; IMP imp; const char *name; int n; } sp[] = {
-        { @selector(appHasNewVersion),      (IMP)qqna_hooked_appHasNewVersion,      "appHasNewVersion",     0 },
-        { @selector(checkNewVersionUpdate), (IMP)qqna_hooked_checkNewVersionUpdate, "checkNewVersionUpdate",0 },
-        { @selector(checkNeedForceUpgrade), (IMP)qqna_hooked_checkNeedForceUpgrade, "checkNeedForceUpgrade",0 },
+static void qqna_hide_upgrade_view(UIView *v) {
+    if (!v || gDisabled) return;
+    if (v.hidden && v.alpha <= 0.01) return;
+    qqna_upg_run("view-didMoveToWindow");
+    v.hidden = YES; v.alpha = 0.0f; v.userInteractionEnabled = NO;
+}
+
+// ---- 服务层：启动任务宿主（v1.2.0 日志抓到的真实类）----
+%hook MABaseApplication
+- (BOOL)appHasNewVersion {
+    if (!gDisabled) qqna_upg_run("appHasNewVersion");
+    return NO;
+}
+%end
+
+%hook ZTPPortalViewController
+- (BOOL)checkNeedForceUpgrade {
+    if (!gDisabled) qqna_upg_run("checkNeedForceUpgrade");
+    return NO;
+}
+%end
+
+// ---- 服务层：关于页新版本更新服务（独立链路，才是"关于"页提示的源头）----
+%hook QQNewVersionUpdateService
+- (BOOL)hasNewVersionUpdate {
+    if (!gDisabled) qqna_upg_run("hasNewVersionUpdate");
+    return NO;
+}
+- (BOOL)needShowNewVersionUpdate:(id)arg {
+    if (!gDisabled) qqna_upg_run("needShowNewVersionUpdate:");
+    return NO;
+}
+- (void)showVersionUpdateAlertView {
+    if (!gDisabled) qqna_upg_run("showVersionUpdateAlertView");
+    return;   // 不弹升级提示
+}
+- (void)showNewVersionUpdateIfNeed {
+    if (!gDisabled) qqna_upg_run("showNewVersionUpdateIfNeed");
+    return;   // 不弹升级提示
+}
+%end
+
+// ---- 视图层兜底：真实弹窗类 ----
+%hook ZTPForceUpdateAlertView
+- (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self); }
+%end
+%hook QQNewViewUpdateDialogWindow
+- (void)didMoveToWindow { %orig; qqna_hide_upgrade_view((UIView *)self); }
+%end
+
+// 单点类存在性探测（O(1) 哈希查几个已知类名，不是遍历，不卡冷启动）
+static void qqna_probe_upgrade_classes(void) {
+    const char *names[] = {
+        "MABaseApplication", "ZTPPortalViewController",
+        "QQNewVersionUpdateService", "ZTPForceUpdateAlertView", "QQNewViewUpdateDialogWindow"
     };
-    for (unsigned int i = 0; i < ncls; i++) {
-        Class c = classes[i];
-        const char *cn = class_getName(c);
-        unsigned int nm = 0; Method *ms = class_copyMethodList(c, &nm);  // 只 hook 自己实现的，避免继承误伤
-        for (unsigned int j = 0; j < nm; j++) {
-            SEL s = method_getName(ms[j]);
-            for (int k = 0; k < 3; k++) if (s == sp[k].sel) {
-                method_setImplementation(ms[j], sp[k].imp);
-                qqna_log("UPG-SVC %s cls=%s kind=inst HOOKED", sp[k].name, cn);
-                sp[k].n++; total++;
-            }
-        }
-        free(ms);
-        Class mc = objc_getMetaClass(cn);  // 类方法
-        nm = 0; ms = class_copyMethodList(mc, &nm);
-        for (unsigned int j = 0; j < nm; j++) {
-            SEL s = method_getName(ms[j]);
-            for (int k = 0; k < 3; k++) if (s == sp[k].sel) {
-                method_setImplementation(ms[j], sp[k].imp);
-                qqna_log("UPG-SVC %s cls=%s kind=class HOOKED", sp[k].name, cn);
-                sp[k].n++; total++;
-            }
-        }
-        free(ms);
-    }
-    free(classes);
-    for (int k = 0; k < 3; k++) qqna_log("UPG-SVC %s hooked=%d", sp[k].name, sp[k].n);
-    qqna_log("UPG-SVC total=%d", total);
-    return total;
-}
-
-static int qqna_hook_upgrade_views(void) {
-    if (!gUpgViewOrig) gUpgViewOrig = [NSMutableDictionary dictionary];
-    int total = 0;
-    unsigned int ncls = 0;
-    Class *classes = objc_copyClassList(&ncls);
-    if (!classes) return 0;
-    for (unsigned int i = 0; i < ncls; i++) {
-        Class c = classes[i];
-        const char *cn = class_getName(c);
-        if (!(strstr(cn, "UpgradeAlert") || strstr(cn, "UpdateDialog") ||
-              strstr(cn, "ForceUpdateAlert") || strstr(cn, "UpdateAlert") ||
-              strstr(cn, "UpgradeTips") || strstr(cn, "NewVersionDialog"))) continue;
-        Class cur = c; BOOL isView = NO;
-        while (cur) { if (cur == [UIView class]) { isView = YES; break; } cur = class_getSuperclass(cur); }
-        if (!isView) continue;
-        SEL sel = @selector(didMoveToWindow);
-        IMP orig = class_replaceMethod(c, sel, (IMP)qqna_hooked_upgrade_view_didMove, "v@:");
-        if (orig) gUpgViewOrig[NSStringFromClass(c)] = [NSValue valueWithPointer:(void *)orig];
-        qqna_log("UPG-VIEW cls=%s HOOKED orig=%p", cn, (void *)orig);
-        total++;
-    }
-    free(classes);
-    qqna_log("UPG-VIEW total=%d", total);
-    return total;
-}
-
-static void qqna_hook_upgrade(void) {
-    qqna_hook_upgrade_svc();
-    qqna_hook_upgrade_views();
+    for (int i = 0; i < 5; i++)
+        qqna_log("UPG-CLS %s %s", names[i], objc_getClass(names[i]) ? "EXISTS" : "ABSENT");
 }
 
 %ctor {
     qqna_init();
     qqna_hook_qboss();
-    qqna_hook_upgrade();
+    qqna_probe_upgrade_classes();
 }
