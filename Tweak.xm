@@ -15,6 +15,7 @@
 #import <unistd.h>
 #import <time.h>
 #import <stdarg.h>
+#import <string.h>
 
 static int   gLogFd    = -1;
 static BOOL  gDisabled = NO;
@@ -44,7 +45,7 @@ static void qqna_init(void) {
     gDisabled = [fm fileExistsAtPath:disPath];
     gLogFd = open([logPath fileSystemRepresentation], O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (gLogFd < 0) return;
-    qqna_log("========== BOOT pid=%d v1.1.2 ==========", getpid());
+    qqna_log("========== BOOT pid=%d v1.2.0 ==========", getpid());
     qqna_log("DISABLED=%s", gDisabled ? "YES" : "NO");
 }
 
@@ -190,7 +191,142 @@ static void qqna_filter_drawer_cell(UIView *cell) {
 - (void)layoutSubviews { %orig; qqna_filter_drawer_cell((UIView *)self); }
 %end
 
+// ===========================================================================
+// v1.2.0 升级弹窗双层拦截（服务层 + 视图层兜底）
+//   服务层：运行时扫描找 appHasNewVersion / checkNewVersionUpdate /
+//           checkNeedForceUpgrade 的真实宿主（实例+元类），返回 NO / 直接 return。
+//   视图层：扫描类名含 UpgradeAlert/UpdateDialog/ForceUpdate 的 UIView 子类，
+//           didMoveToWindow 隐藏自身；命中打 12 行调用栈（节流 60s）。
+//   不写死类名（v1.1.0 教训），一次装机日志即可看到真实宿主。
+// ===========================================================================
+static int       gUpgHitCount = 0;
+static NSString *gLastUpgKey  = nil;
+static time_t    gLastUpgTime = 0;
+static NSMutableDictionary *gUpgViewOrig = nil;
+
+static void qqna_report_upgrade_view(const char *cls) {
+    gUpgHitCount++;
+    NSString *key = [NSString stringWithFormat:@"view|%s", cls];
+    time_t now = time(NULL);
+    if ([key isEqualToString:gLastUpgKey] && (now - gLastUpgTime) < 60) {
+        if (gUpgHitCount % 20 == 0) qqna_log("UPG-VIEW-HIT cnt=%d (throttled)", gUpgHitCount);
+        return;
+    }
+    gLastUpgKey = [key copy];
+    gLastUpgTime = now;
+    qqna_log("UPG-VIEW-HIT cnt=%d cls=%s (service layer missed!)", gUpgHitCount, cls);
+    NSArray *stack = [NSThread callStackSymbols];
+    NSUInteger lim = stack.count < 12 ? stack.count : 12;
+    for (NSUInteger i = 0; i < lim; i++) qqna_log("   stack %s", [stack[i] UTF8String]);
+}
+
+static BOOL qqna_hooked_appHasNewVersion(id self, SEL _cmd) {
+    if (!gDisabled) {
+        gUpgHitCount++;
+        if (gUpgHitCount % 20 == 1) qqna_log("UPG-SVC-RUN appHasNewVersion cls=%s cnt=%d->NO", class_getName([self class]), gUpgHitCount);
+    }
+    return NO;   // 让 QQ 认为没新版本
+}
+static void qqna_hooked_checkNewVersionUpdate(id self, SEL _cmd) {
+    if (!gDisabled) {
+        gUpgHitCount++;
+        if (gUpgHitCount % 20 == 1) qqna_log("UPG-SVC-RUN checkNewVersionUpdate cls=%s cnt=%d->skip", class_getName([self class]), gUpgHitCount);
+    }
+    // 不调 orig，跳过版本检查任务
+}
+static BOOL qqna_hooked_checkNeedForceUpgrade(id self, SEL _cmd) {
+    if (!gDisabled) {
+        gUpgHitCount++;
+        if (gUpgHitCount % 20 == 1) qqna_log("UPG-SVC-RUN checkNeedForceUpgrade cls=%s cnt=%d->NO", class_getName([self class]), gUpgHitCount);
+    }
+    return NO;   // 阻止强制升级
+}
+
+static void qqna_hooked_upgrade_view_didMove(id self, SEL _cmd) {
+    NSString *cn = NSStringFromClass([self class]);
+    NSValue *ov = gUpgViewOrig[cn];
+    if (ov) { IMP orig = [ov pointerValue]; if (orig) ((void(*)(id, SEL))orig)(self, _cmd); }
+    if (!gDisabled) {
+        qqna_report_upgrade_view([cn UTF8String]);
+        UIView *v = (UIView *)self;
+        v.hidden = YES; v.alpha = 0.0f; v.userInteractionEnabled = NO;
+    }
+}
+
+static int qqna_hook_upgrade_svc(void) {
+    int total = 0;
+    unsigned int ncls = 0;
+    Class *classes = objc_copyClassList(&ncls);
+    if (!classes) return 0;
+    struct { SEL sel; IMP imp; const char *name; int n; } sp[] = {
+        { @selector(appHasNewVersion),      (IMP)qqna_hooked_appHasNewVersion,      "appHasNewVersion",     0 },
+        { @selector(checkNewVersionUpdate), (IMP)qqna_hooked_checkNewVersionUpdate, "checkNewVersionUpdate",0 },
+        { @selector(checkNeedForceUpgrade), (IMP)qqna_hooked_checkNeedForceUpgrade, "checkNeedForceUpgrade",0 },
+    };
+    for (unsigned int i = 0; i < ncls; i++) {
+        Class c = classes[i];
+        const char *cn = class_getName(c);
+        unsigned int nm = 0; Method *ms = class_copyMethodList(c, &nm);  // 只 hook 自己实现的，避免继承误伤
+        for (unsigned int j = 0; j < nm; j++) {
+            SEL s = method_getName(ms[j]);
+            for (int k = 0; k < 3; k++) if (s == sp[k].sel) {
+                method_setImplementation(ms[j], sp[k].imp);
+                qqna_log("UPG-SVC %s cls=%s kind=inst HOOKED", sp[k].name, cn);
+                sp[k].n++; total++;
+            }
+        }
+        free(ms);
+        Class mc = objc_getMetaClass(cn);  // 类方法
+        nm = 0; ms = class_copyMethodList(mc, &nm);
+        for (unsigned int j = 0; j < nm; j++) {
+            SEL s = method_getName(ms[j]);
+            for (int k = 0; k < 3; k++) if (s == sp[k].sel) {
+                method_setImplementation(ms[j], sp[k].imp);
+                qqna_log("UPG-SVC %s cls=%s kind=class HOOKED", sp[k].name, cn);
+                sp[k].n++; total++;
+            }
+        }
+        free(ms);
+    }
+    free(classes);
+    for (int k = 0; k < 3; k++) qqna_log("UPG-SVC %s hooked=%d", sp[k].name, sp[k].n);
+    qqna_log("UPG-SVC total=%d", total);
+    return total;
+}
+
+static int qqna_hook_upgrade_views(void) {
+    if (!gUpgViewOrig) gUpgViewOrig = [NSMutableDictionary dictionary];
+    int total = 0;
+    unsigned int ncls = 0;
+    Class *classes = objc_copyClassList(&ncls);
+    if (!classes) return 0;
+    for (unsigned int i = 0; i < ncls; i++) {
+        Class c = classes[i];
+        const char *cn = class_getName(c);
+        if (!(strstr(cn, "UpgradeAlert") || strstr(cn, "UpdateDialog") ||
+              strstr(cn, "ForceUpdateAlert") || strstr(cn, "UpdateAlert") ||
+              strstr(cn, "UpgradeTips") || strstr(cn, "NewVersionDialog"))) continue;
+        Class cur = c; BOOL isView = NO;
+        while (cur) { if (cur == [UIView class]) { isView = YES; break; } cur = class_getSuperclass(cur); }
+        if (!isView) continue;
+        SEL sel = @selector(didMoveToWindow);
+        IMP orig = class_replaceMethod(c, sel, (IMP)qqna_hooked_upgrade_view_didMove, "v@:");
+        if (orig) gUpgViewOrig[NSStringFromClass(c)] = [NSValue valueWithPointer:orig];
+        qqna_log("UPG-VIEW cls=%s HOOKED orig=%p", cn, (void *)orig);
+        total++;
+    }
+    free(classes);
+    qqna_log("UPG-VIEW total=%d", total);
+    return total;
+}
+
+static void qqna_hook_upgrade(void) {
+    qqna_hook_upgrade_svc();
+    qqna_hook_upgrade_views();
+}
+
 %ctor {
     qqna_init();
     qqna_hook_qboss();
+    qqna_hook_upgrade();
 }
